@@ -1,0 +1,30 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.polylark/translate",
+  "title": "PolyLark",
+  "description": "Quote and translate documents, images, audio and video into multiple languages.",
+  "version": "1.0.0",
+  "websiteUrl": "https://polylark.com/mcp/access",
+  "repository": {
+    "url": "https://github.com/lvyinchao/polylark-agents",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://polylark.com/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Bearer token from https://polylark.com/mcp/access. Public catalog works without a token.",
+          "isSecret": true,
+          "isRequired": false,
+          "value": "Bearer {POLYLARK_TOKEN}",
+          "variables": {
+            "POLYLARK_TOKEN": { "description": "Your PolyLark member key", "isSecret": true, "isRequired": true }
+          }
+        }
+      ]
+    }
+  ]
+}
