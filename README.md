@@ -57,9 +57,9 @@ The following examples describe the launch configuration. Check the live catalog
 | PDF, DOCX | auto | 20 MiB and 10 billable pages |
 | JPG, PNG, WebP | explicit | 10 MiB and 4,000 pixels per side |
 | WAV | auto | Mono PCM16, 16 kHz, 3 minutes |
-| MP4, MOV | explicit | H.264 and AAC, 200 MiB, 3 minutes |
+| MP4, MOV | explicit | H.264 and AAC, 200 MiB, 30 minutes |
 
-Video modes are `speech` for dubbing and subtitles, `visual` for on-screen text and `combined` for both. A quote covers all requested targets. Use the same quote for a retry after a lost response. Check status at intervals of at least 15 seconds. Completion emails use the site's normal notification settings. Downloads expire, so collect results promptly.
+Video modes are `speech` for dubbing and subtitles, `visual` for on-screen text and `combined` for both. Long videos are automatically split at keyframes and returned as one MP4 per target. Voices and subtitles can vary at cuts. The original duration in milliseconds determines the price. Multiply by the live per-minute rate, divide by 60,000 and round up once per target to a whole credit. A 16-second clip at 200 credits per minute costs 54 credits per target. A quote covers all requested targets. Use the same quote for a retry after a lost response. Check status at intervals of at least 15 seconds. Completion emails use the site's normal notification settings. Downloads expire, so collect results promptly.
 
 ## 中文快速开始
 
