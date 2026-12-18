@@ -20,6 +20,18 @@ JOB = "j" + "a" * 18
 QUOTE = {"credits": 10, "quote_id": "q_example", "targets": ["zh", "ja"]}
 
 
+def live_config():
+    def mode(kind, formats, sources, mib, **options):
+        return {"kind": kind, "formats": formats, "sources": sources, "max_mib": mib,
+                "targets": ["en", "zh", "ja"], "max_targets": 3, **options}
+    return {"contract": 1, "upload": {"threshold_bytes": 20 * pl.MIB, "chunk_bytes": 8 * pl.MIB},
+            "modes": {"document": mode("document", ["pdf", "docx"], ["auto"], 20),
+                      "image": mode("image", ["jpg", "webp"], ["en", "zh"], 10),
+                      "audio": mode("audio", ["wav"], ["auto"], 6, pcm16_mono_hz=16000, max_seconds=180),
+                      "speech": mode("video", ["mp4", "mov"], ["en", "zh"], 200, max_seconds=180),
+                      "visual": mode("video", ["mp4", "mov"], ["en", "zh"], 200, max_seconds=180)}}
+
+
 class Reply(BytesIO):
     def __init__(self, data, status=200, **headers):
         super().__init__(data if isinstance(data, bytes) else json.dumps(data).encode())
@@ -42,15 +54,28 @@ class ClientTests(unittest.TestCase):
         self.folder = Path(tmp.name)
         self.responses = []
         self.requests = []
+        self.config = live_config()
+        self.catalog_gets = 0
 
         def connection(host, **options):
             self.assertEqual(host, "polylark.com")
             self.assertGreater(options["timeout"], 0)
+            fetching = False
 
             def record(method, path, body, headers):
+                nonlocal fetching
+                if path == "/mcp/v1/catalog":
+                    self.assertEqual((method, body), ("GET", None))
+                    self.assertNotIn("Authorization", headers)
+                    self.assertEqual(headers["Cache-Control"], "no-cache")
+                    self.catalog_gets += 1
+                    fetching = True
+                    return
                 self.requests.append((method, path, body, dict(headers)))
 
             def reply():
+                if fetching:
+                    return self.config if isinstance(self.config, Reply) else Reply(self.config)
                 if not self.responses:
                     self.fail("Unexpected request")
                 response = self.responses.pop(0)
@@ -94,6 +119,22 @@ class ClientTests(unittest.TestCase):
         self.assertNotIn("id", messages[1])
         self.assertEqual(messages[2]["params"], {"name": "polylark_catalog", "arguments": {"mode": "document"}})
         self.assertEqual(self.requests[2][3]["MCP-Protocol-Version"], "2025-06-18")
+        self.assertEqual(self.catalog_gets, 0)
+
+    def test_public_catalog_does_not_read_env_and_accepts_new_mode_names(self):
+        self.rpc({"mode": "dubbing-v2"})
+        original = os.environ.get
+
+        def reject_token(key, default=None):
+            if key == "POLYLARK_TOKEN":
+                self.fail("Catalog cannot read the token")
+            return original(key, default)
+
+        with patch.object(os.environ, "get", reject_token):
+            self.cli("catalog", "--mode", "dubbing-v2")
+        msg = json.loads(self.requests[0][2])
+        self.assertEqual(msg["params"]["clientInfo"]["version"], "1.0.1")
+        self.assertEqual(json.loads(self.requests[-1][2])["params"]["arguments"], {"mode": "dubbing-v2"})
 
     def test_missing_tokens_and_invalid_ids_never_contact_server(self):
         self.cli("balance", code=1, token="")
@@ -109,6 +150,7 @@ class ClientTests(unittest.TestCase):
         self.responses.append(Reply(QUOTE))
         self.assertEqual(self.cli("quote", path, "--targets", "zh,ja"), QUOTE)
         self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.catalog_gets, 1)
         method, url, body, headers = self.requests[0]
         self.assertEqual((method, url, body), ("POST", "/mcp/upload", path.read_bytes()))
         self.assertEqual(headers["Authorization"], "Bearer " + TOKEN)
@@ -118,6 +160,63 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(headers["X-Source"], "auto")
         self.assertEqual(headers["X-Targets"], "zh,ja")
         self.assertNotIn("Content-Range", headers)
+
+    def test_quote_refreshes_format_mode_languages_and_limits_each_time(self):
+        path = self.folder / "slides.PPTX"
+        path.write_bytes(b"slides")
+        args = ["quote", path, "--source", "en-US", "--targets", "pt-BR,zh-Hant"]
+        self.cli(*args, code=1)
+        spec = self.config["modes"]["slides-v2"] = {
+            "kind": "document", "formats": ["pptx"], "sources": ["en-US"], "targets": ["pt-BR", "zh-Hant"],
+            "max_mib": 1, "max_targets": 1,
+        }
+        self.cli(*args, code=1)
+        spec["max_targets"] = 2
+        self.config["service_url"] = "https://example.invalid/other"
+        self.responses.append(Reply({"quote_id": "q_example", "targets": spec["targets"], "credits": 19}))
+        self.assertEqual(self.cli(*args)["credits"], 19)
+        self.assertEqual(self.requests[0][1], "/mcp/upload")
+        self.assertEqual(self.requests[0][3]["X-Translation-Mode"], "slides-v2")
+        self.assertEqual(self.requests[0][3]["X-Targets"], "pt-BR,zh-Hant")
+        spec["targets"].pop()
+        self.cli(*args, code=1)
+        spec["targets"].append("zh-Hant")
+        path.write_bytes(b"f" * (pl.MIB + 1))
+        self.cli(*args, code=1)
+        spec["max_mib"] = 2
+        self.responses.append(Reply(QUOTE))
+        self.cli(*args, "--mode", "slides-v2")
+        self.assertEqual((self.catalog_gets, len(self.requests)), (6, 2))
+
+    def test_bad_catalogs_fail_closed_without_credentials_or_file(self):
+        path = self.folder / "example.pdf"
+        path.write_bytes(b"local")
+        for invalid in [None, {}, {"contract": 2}, {"contract": True}, {"modes": []},
+                        {"upload": {"chunk_bytes": 0, "threshold_bytes": 50}},
+                        {"upload": {"chunk_bytes": 1, "threshold_bytes": 65 * pl.MIB}},
+                        {"upload": {"chunk_bytes": "12", "threshold_bytes": 52}},
+                        Reply(b"invalid"), Reply({}, 302), Reply({}, 503)]:
+            self.config = {**live_config(), **invalid} if isinstance(invalid, dict) and invalid else invalid
+            self.cli("quote", path, "--targets", "zh", code=1)
+        for field, value in (("targets", "zh"), ("sources", ["auto\n"]), ("max_mib", True),
+                             ("max_targets", None), ("kind", {}), ("max_seconds", -1),
+                             ("formats", [None]), ("formats", []), ("targets", ["zh", "en\r\n"])):
+            self.config = live_config()
+            self.config["modes"]["document"][field] = value
+            self.cli("quote", path, "--targets", "zh", code=1)
+        self.assertFalse(self.requests)
+
+    def test_new_upload_plan_and_unambiguous_video_mode(self):
+        path = self.folder / "file.mp4"
+        path.write_bytes(b"1234567")
+        self.config["modes"].pop("visual")
+        self.config["upload"] = {"threshold_bytes": 6, "chunk_bytes": 3}
+        self.responses.extend([Reply({"upload_id": "u_1", "received": i, "total": 7}) for i in (3, 6)])
+        self.responses.append(Reply(QUOTE))
+        self.cli("quote", path, "--source", "en", "--targets", "zh,ja")
+        self.assertEqual([r[2] for r in self.requests], [b"123", b"456", b"7"])
+        self.assertEqual(self.requests[-1][3]["Content-Range"], "bytes 6-6/7")
+        self.assertEqual(self.requests[-1][3]["X-Translation-Mode"], "speech")
 
     def test_bad_language_and_incompatible_formats_are_local_errors(self):
         image = self.folder / "sample.jpeg"
@@ -146,6 +245,9 @@ class ClientTests(unittest.TestCase):
                 self.responses.append(Reply(QUOTE))
                 self.cli("quote", path, "--targets", "zh,ja")
                 self.assertEqual(self.requests[0][2], path.read_bytes())
+        self.config["modes"]["audio"]["max_seconds"] = 0.5
+        self.cli("quote", path, "--targets", "zh", code=1)
+        self.assertEqual(len(self.requests), 1)
 
     def test_video_requires_explicit_mode_and_sequential_chunk_acknowledgements(self):
         path = self.folder / "clip.mp4"

@@ -3,7 +3,7 @@
   "name": "com.polylark/translate",
   "title": "PolyLark",
   "description": "Quote and translate documents, images, audio and video into multiple languages.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "websiteUrl": "https://polylark.com/mcp/access",
   "repository": {
     "url": "https://github.com/lvyinchao/polylark-agents",

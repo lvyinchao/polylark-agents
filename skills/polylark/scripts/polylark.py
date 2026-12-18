@@ -13,15 +13,11 @@ import tempfile
 import wave
 
 
+VERSION = "1.0.1"
 MIB = 1024 * 1024
-VIDEO = ("speech", "visual", "combined")
-MODES = ("document", "image", "audio", *VIDEO)
-EXTENSIONS = {"pdf": "document", "docx": "document", "png": "image", "jpg": "image",
-              "webp": "image", "wav": "audio", "mp4": "video", "mov": "video"}
-LIMITS = {"document": 20, "image": 10, "audio": 6, "video": 200}
+MODE = r"[a-zA-Z][a-zA-Z0-9_-]{0,63}"
+LANG = r"[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8}){0,3}"
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
-WAV_HELP = ("Use mono 16 kHz PCM16 WAV up to 180 seconds. If conversion is authorized, "
-            "convert locally with ffmpeg -n -i INPUT -vn -ac 1 -ar 16000 -c:a pcm_s16le OUTPUT.wav")
 
 
 class ClientError(Exception):
@@ -53,7 +49,7 @@ def request(path, token, body=None, headers=None):
     # HTTPSConnection sends to this host only. No proxy, redirect or retry logic.
     connection = http.client.HTTPSConnection("polylark.com", timeout=180)
     try:
-        fields = {"Accept": "application/json", "User-Agent": "polylark-skill/1.0.0", **(headers or {})}
+        fields = {"Accept": "application/json", "User-Agent": "polylark-skill/" + VERSION, **(headers or {})}
         if token:
             fields["Authorization"] = "Bearer " + token
         connection.request("GET" if body is None else "POST", "/mcp" + path, body, fields)
@@ -85,7 +81,7 @@ def tool(token, name, arguments):
         return data["result"]
 
     init = rpc("initialize", {"protocolVersion": VERSIONS[0], "capabilities": {},
-                              "clientInfo": {"name": "polylark-skill", "version": "1.0.0"}}, 1)
+                              "clientInfo": {"name": "polylark-skill", "version": VERSION}}, 1)
     version = init.get("protocolVersion")
     if version not in VERSIONS:
         raise ClientError("Unsupported MCP protocol")
@@ -97,42 +93,85 @@ def tool(token, name, arguments):
     return out
 
 
-def check_audio(file):
+def live_catalog():
+    """Fetch data only. Remote fields cannot change the network destination or run code."""
+    with request("/v1/catalog", None, headers={"Cache-Control": "no-cache"}) as response:
+        if response.status != 200 or response.getheader("Content-Type", "").split(";")[0].lower() != "application/json":
+            raise ClientError("Expected the current PolyLark catalog")
+        data = read_json(response)
+    invalid = "Invalid or incompatible PolyLark catalog"
+    if type(data.get("contract")) is not int or data["contract"] != 1:
+        raise ClientError(invalid)
+    modes, upload = data.get("modes"), data.get("upload")
+    if not isinstance(modes, dict) or not modes or not isinstance(upload, dict):
+        raise ClientError(invalid)
+    threshold, chunk = upload.get("threshold_bytes"), upload.get("chunk_bytes")
+    if type(threshold) is not int or type(chunk) is not int or not 0 < chunk <= threshold <= 64 * MIB:
+        raise ClientError(invalid)
+    for mode, spec in modes.items():
+        if (not re.fullmatch(MODE, mode) or not isinstance(spec, dict)
+                or spec.get("kind") not in ("document", "image", "audio", "video")):
+            raise ClientError(invalid)
+        for field, pattern in (("formats", r"[a-z0-9]{1,16}"), ("sources", LANG), ("targets", LANG)):
+            values = spec.get(field)
+            if not isinstance(values, list) or not values or any(
+                    not isinstance(v, str) or not re.fullmatch(pattern, v) for v in values):
+                raise ClientError(invalid)
+        for field in ("max_mib", "max_targets"):
+            if type(spec.get(field)) is not int or not 0 < spec[field] <= 2**31:
+                raise ClientError(invalid)
+        if "max_seconds" in spec and (type(spec["max_seconds"]) not in (int, float)
+                                      or not 0 < spec["max_seconds"] <= 2**31):
+            raise ClientError(invalid)
+        if "pcm16_mono_hz" in spec and (spec["kind"] != "audio" or type(spec["pcm16_mono_hz"]) is not int
+                                        or not 0 < spec["pcm16_mono_hz"] <= 384000):
+            raise ClientError(invalid)
+    return modes, threshold, chunk
+
+
+def wav_help(rate):
+    return (f"Use mono {rate} Hz PCM16 WAV. If conversion is authorized, "
+            f"convert locally with ffmpeg -n -i INPUT -vn -ac 1 -ar {rate} -c:a pcm_s16le OUTPUT.wav")
+
+
+def check_audio(file, spec):
+    rate = spec.get("pcm16_mono_hz")
     try:
         with wave.open(file, "rb") as wav:
-            if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getcomptype()) != (1, 2, 16000, "NONE"):
-                raise ClientError(WAV_HELP)
-            if not 0 < wav.getnframes() <= 180 * 16000:
-                raise ClientError("Audio must be at most 180 seconds and nonempty")
+            if rate and (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getcomptype()) != (1, 2, rate, "NONE"):
+                raise ClientError(wav_help(rate))
+            if "max_seconds" in spec and not 0 < wav.getnframes() <= spec["max_seconds"] * wav.getframerate():
+                raise ClientError(f"Audio must be nonempty and at most {spec['max_seconds']} seconds")
     except (wave.Error, EOFError, ValueError):
-        raise ClientError(WAV_HELP) from None
+        raise ClientError(wav_help(rate) if rate else "Invalid WAV file") from None
     file.seek(0)
 
 
 def quote(token, args):
+    modes, threshold, chunk_size = live_catalog()
     ext = args.file.suffix.lower().lstrip(".")
-    if ext == "jpeg":
+    if ext == "jpeg" and not any(ext in spec["formats"] for spec in modes.values()):
         ext = "jpg"
-    kind = EXTENSIONS.get(ext)
-    if not kind:
-        if ext in ("mp3", "m4a", "aac", "flac", "opus", "ogg", "aiff") or args.mode == "audio":
-            raise ClientError(WAV_HELP)
-        raise ClientError("Use PDF, DOCX, JPG, PNG, WebP, WAV, MP4 or MOV")
-    mode = args.mode or kind
-    if kind == "video" and mode not in VIDEO:
-        raise ClientError("Choose --mode speech, visual or combined")
-    if kind != "video" and mode != kind:
-        raise ClientError("Translation mode does not match file type")
-    source = args.source or "auto"
-    if kind in ("image", "video"):
-        if not re.fullmatch("[a-z]{2,3}", source):
-            raise ClientError("Specify --source for images and videos")
-    elif source != "auto":
-        raise ClientError("Use --source auto for documents and audio")
+    matches = [name for name, spec in modes.items() if ext in spec["formats"]]
+    if not matches:
+        if ext in ("mp3", "m4a", "aac", "flac", "opus", "ogg", "aiff"):
+            for spec in modes.values():
+                if "wav" in spec["formats"] and "pcm16_mono_hz" in spec:
+                    raise ClientError(wav_help(spec["pcm16_mono_hz"]))
+        raise ClientError("Unsupported format. Run catalog for current options")
+    if args.mode is None and len(matches) != 1:
+        raise ClientError("Choose --mode from " + ", ".join(matches))
+    mode = args.mode if args.mode is not None else matches[0]
+    if mode not in matches:
+        raise ClientError("Mode unavailable for this format. Run catalog for current options")
+    spec = modes[mode]
+    source = "auto" if args.source is None else args.source
+    if source not in spec["sources"]:
+        raise ClientError("Specify a supported --source for this mode")
     targets = args.targets.split(",")
-    if (len(set(targets)) != len(targets) or source in targets or len(targets) > (25 if kind == "audio" else 15)
-            or any(not re.fullmatch("[a-z]{2,3}", t) for t in targets)):
-        raise ClientError("Use distinct comma-separated target language codes different from the source")
+    if (len(set(targets)) != len(targets) or source in targets or len(targets) > spec["max_targets"]
+            or any(t not in spec["targets"] for t in targets)):
+        raise ClientError("Check target codes and count against the catalog. Use distinct targets different from the source")
     headers = {"Content-Type": "application/octet-stream", "X-Document-Type": ext,
                "X-Translation-Mode": mode, "X-Source": source, "X-Targets": args.targets}
     if args.file.is_symlink() or not args.file.is_file():
@@ -140,11 +179,17 @@ def quote(token, args):
     with args.file.open("rb") as file:
         info = os.fstat(file.fileno())
         size = info.st_size
-        if not stat.S_ISREG(info.st_mode) or not 0 < size <= LIMITS[kind] * MIB:
-            raise ClientError(f"Choose a nonempty {kind} up to {LIMITS[kind]} MiB")
-        if kind == "audio":
-            check_audio(file)
-        part = 8 * MIB if size > 20 * MIB else size
+        if not stat.S_ISREG(info.st_mode) or not 0 < size <= spec["max_mib"] * MIB:
+            raise ClientError(f"Choose a nonempty {spec['kind']} up to {spec['max_mib']} MiB")
+        if spec["kind"] == "audio" and ext == "wav":
+            check_audio(file, spec)
+        # The v1 service accepts ranges only for video. File contents and
+        # video timing are validated at the service before a quote is issued.
+        part = chunk_size if spec["kind"] == "video" and size > threshold else size
+        if part > 64 * MIB:
+            raise ClientError("Single upload exceeds the client memory limit")
+        if size > 4096 * part:
+            raise ClientError("Too many upload chunks")
         for start in range(0, size, part):
             end = min(start + part, size)
             chunk = file.read(end - start)
@@ -192,6 +237,8 @@ def download(token, job, output):
 
 def run(args, token):
     if args.command == "catalog":
+        if args.mode is not None and not re.fullmatch(MODE, args.mode):
+            raise ClientError("Invalid mode name")
         return tool(None, "catalog", {"mode": args.mode} if args.mode else {})
     # Reject unrelated credentials locally before sending anything.
     if not re.fullmatch(r"plk_[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{43}", token):
@@ -213,15 +260,16 @@ def run(args, token):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--version", action="version", version=VERSION)
     commands = parser.add_subparsers(dest="command", required=True)
     catalog = commands.add_parser("catalog", help="Check formats, language pairs and pricing")
-    catalog.add_argument("--mode", choices=MODES)
+    catalog.add_argument("--mode")
     commands.add_parser("balance", help="Check available credits")
     upload = commands.add_parser("quote", help="Upload a file for a quote without starting translation", allow_abbrev=False)
     upload.add_argument("file", type=Path)
-    upload.add_argument("--source", help="Language code, required for images and video")
+    upload.add_argument("--source", help="Language code, defaults to auto where supported")
     upload.add_argument("--targets", required=True, help="Comma-separated codes, e.g. zh,ja")
-    upload.add_argument("--mode", choices=MODES, help="Required for videos")
+    upload.add_argument("--mode", help="Required if multiple modes match the file format")
     submit = commands.add_parser("submit", help="Spend credits on an approved quote", allow_abbrev=False)
     submit.add_argument("quote_id")
     submit.add_argument("--confirm-credits", type=int, required=True, help="Exact approved total")
@@ -230,7 +278,7 @@ def main(argv=None):
     save.add_argument("job_id")
     save.add_argument("output", type=Path)
     args = parser.parse_args(argv)
-    token = os.environ.get("POLYLARK_TOKEN", "")
+    token = "" if args.command == "catalog" else os.environ.get("POLYLARK_TOKEN", "")
     try:
         result = run(args, token)
         code = 0
