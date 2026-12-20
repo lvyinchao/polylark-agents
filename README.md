@@ -1,5 +1,7 @@
 # PolyLark for AI agents
 
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/lvyinchao/polylark-agents)
+
 Translate a PDF into two languages, dub a product demo, change the lettering on a poster, or hear a recording in another language. Get a per-file quote before using credits. Jobs run in the background and can be collected with the same member key.
 
 [Agent access](https://polylark.com/mcp/access) · [Pricing](https://polylark.com/pricing) · [Privacy](https://polylark.com/privacy) · [Support](https://polylark.com/support)
